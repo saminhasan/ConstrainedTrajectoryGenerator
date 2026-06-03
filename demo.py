@@ -1,238 +1,208 @@
-"""Plotting demo for the trajectory generators."""
+"""Plot and check example trajectories."""
 
-import matplotlib.pyplot as plt  # Import pyplot after setting the backend.
+from __future__ import annotations
+
+from typing import TypedDict
+
+import matplotlib.pyplot as plt
 import numpy as np
-from scipy.signal import lfilter  # Use finite-difference filters to estimate derivatives.
+from numpy.typing import NDArray
+from scipy.signal import lfilter
 
-from trajectory_generator import MultiAxisTrajectoryGenerator
-from trajectory_generator import SingleAxisTrajectoryGenerator
-
-
-DT = 0.001  # Use a small simulation step so the derivative checks are stable.
-TRIM = 20  # Drop the first few samples to remove filter startup transients.
+from trajectory_generator import MultiTrajectory, Trajectory
 
 
-def backward_differences(values, dt):  # Use a five-point backward-difference filter to estimate velocity, acceleration, and jerk.
-    velocity = lfilter(np.array([25, -48, 36, -16, 3], dtype=float) / (12.0 * dt), [1.0], values)  
-    acceleration = lfilter(np.array([35, -104, 114, -56, 11], dtype=float) / (12.0 * dt**2), [1.0], values) 
-    jerk = lfilter(np.array([5, -18, 24, -14, 3], dtype=float) / (2.0 * dt**3), [1.0], values) 
-    return velocity, acceleration, jerk 
+FloatArray = NDArray[np.float64]
+DT = 0.001
+TRIM = 20
 
 
-def sample_single_axis():  # Generate one complete single-axis motion.
-    trajectory = SingleAxisTrajectoryGenerator( 
-        pos_min=0.0,  # Set the minimum position.
-        pos_max=100.0,  # Set the maximum position.
-        init_pos=2.0,  # Start near the lower bound.
-        limits=[100.0, 500.0, 1000.0],  # Set velocity, acceleration, and jerk limits. Can be only velocity limit if higher orders are not needed.
-    )  # Finish the generator setup.
+class SingleSample(TypedDict):
+    targets: list[float]
+    positions: FloatArray
+    time: FloatArray
+    velocity: FloatArray
+    acceleration: FloatArray
+    jerk: FloatArray
+    limits: FloatArray
+
+
+class MultiSample(TypedDict):
+    targets: list[list[float]]
+    positions: FloatArray
+    time: FloatArray
+    velocity: FloatArray
+    acceleration: FloatArray
+    jerk: FloatArray
+    limits: FloatArray
+
+
+def backward_differences(values: FloatArray, dt: float) -> tuple[FloatArray, FloatArray, FloatArray]:
+    velocity = lfilter(np.array([25, -48, 36, -16, 3], dtype=float) / (12.0 * dt), [1.0], values)
+    acceleration = lfilter(np.array([35, -104, 114, -56, 11], dtype=float) / (12.0 * dt**2), [1.0], values)
+    jerk = lfilter(np.array([5, -18, 24, -14, 3], dtype=float) / (2.0 * dt**3), [1.0], values)
+    return velocity.astype(float), acceleration.astype(float), jerk.astype(float)
+
+
+def sample_single_axis() -> SingleSample:
+    motion = Trajectory(
+        start=2.0,
+        velocity=100.0,
+        acceleration=500.0,
+        jerk=1000.0,
+        bounds=(0.0, 100.0),
+    )
 
     targets = [100.0, 10.0, 60.0]
-    for target in targets:  # Add each target to the queue.
-        trajectory.update_target(target)  # Queue the target.
+    for target in targets:
+        motion.move_to(target)
 
-    positions = []
-    while trajectory.is_busy() or trajectory.queue_size() > 0:  # Step the generator until it finishes.
-        positions.append(trajectory.get_position(DT))  # Advance the motion and save the position.
+    positions: list[float] = []
+    while not motion.done:
+        positions.append(motion.step(DT))
 
+    position_array = np.asarray(positions, dtype=float)
+    time = np.arange(len(position_array), dtype=float) * DT
+    velocity, acceleration, jerk = backward_differences(position_array, DT)
 
-    positions = np.asarray(positions, dtype=float)  # Convert the list to a NumPy array.
-    time = np.arange(len(positions), dtype=float) * DT  # Build the matching time vector.
-    velocity, acceleration, jerk = backward_differences(positions, DT)  # Estimate derivatives for checking.
-
-    if len(positions) > TRIM:  # Trim the startup transient once, right before returning the data.
-        positions = positions[TRIM:]  # Remove the transient from the position trace.
-        time = time[TRIM:]  # Remove the transient from the time vector.
-        velocity = velocity[TRIM:]  # Remove the transient from the velocity trace.
-        acceleration = acceleration[TRIM:]  # Remove the transient from the acceleration trace.
-        jerk = jerk[TRIM:]  # Remove the transient from the jerk trace.
-
-    return {  # Return everything the plots and checks need.
-        "trajectory": trajectory,  # Return the generator object.
-        "targets": targets,  # Return the queued targets.
-        "positions": positions,  # Return the sampled positions.
-        "time": time,  # Return the time vector.
-        "velocity": velocity,  # Return the estimated velocity.
-        "acceleration": acceleration,  # Return the estimated acceleration.
-        "jerk": jerk,  # Return the estimated jerk.
-        "limits": np.asarray(trajectory.limits, dtype=float),  # Return the configured limits.
-    }  # Finish the data dictionary.
+    return {
+        "targets": targets,
+        "positions": position_array[TRIM:],
+        "time": time[TRIM:],
+        "velocity": velocity[TRIM:],
+        "acceleration": acceleration[TRIM:],
+        "jerk": jerk[TRIM:],
+        "limits": motion.limits,
+    }
 
 
-def sample_multi_axis():  # Generate one complete multi-axis motion.
-    trajectory = MultiAxisTrajectoryGenerator(  # Create the multi-axis generator.
-        axis_n=3,  # Use three axes.
-        pos_min=[0.0, 0.0, 0.0],  # Set the minimum position on each axis.
-        pos_max=[100.0, 100.0, 100.0],  # Set the maximum position on each axis.
-        init_pos=[20.0, 50.0, 10.0],  # Start at a valid pose.
-        limits=[  # Set per-axis velocity, acceleration, and jerk limits.
-            [50.0, 200.0, 1000.0],  # Axis 0 limits.
-            [30.0, 120.0, 800.0],  # Axis 1 limits.
-            [80.0, 300.0, 1500.0],  # Axis 2 limits.
-        ],
-    )  # Finish the generator setup.
+def sample_multi_axis() -> MultiSample:
+    motion = MultiTrajectory(
+        start=[20.0, 50.0, 10.0],
+        velocity=[50.0, 30.0, 80.0],
+        acceleration=[200.0, 120.0, 300.0],
+        jerk=[1000.0, 800.0, 1500.0],
+        bounds=([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
+    )
 
-    targets = [  # Define a simple queue of target poses.
-        [80.0, 20.0, 90.0],  # First pose.
-        [10.0, 90.0, 40.0],  # Second pose.
-        [60.0, 40.0, 70.0],  # Third pose.
-    ]  # Finish the target list.
-    for target in targets:  # Add each pose to the queue.
-        trajectory.update_target(target)  # Queue the pose.
+    targets = [
+        [80.0, 20.0, 90.0],
+        [10.0, 90.0, 40.0],
+        [60.0, 40.0, 70.0],
+    ]
+    for target in targets:
+        motion.move_to(target)
 
-    positions = []  # Store sampled poses here.
-    while trajectory.is_busy() or trajectory.queue_size() > 0:  # Step the generator until it finishes.
-        positions.append(trajectory.get_position(DT))  # Advance the motion and save the pose.
+    samples: list[FloatArray] = []
+    while not motion.done:
+        samples.append(motion.step(DT))
 
-    positions = np.asarray(positions, dtype=float)  # Convert the list to a NumPy array.
-    time = np.arange(len(positions), dtype=float) * DT  # Build the matching time vector.
+    positions = np.asarray(samples, dtype=float)
+    time = np.arange(len(positions), dtype=float) * DT
 
-    velocity = []  # Store per-axis velocity estimates here.
-    acceleration = []  # Store per-axis acceleration estimates here.
-    jerk = []  # Store per-axis jerk estimates here.
-    for axis in range(positions.shape[1]):  # Process each axis independently.
-        axis_velocity, axis_acceleration, axis_jerk = backward_differences(positions[:, axis], DT)  # Estimate derivatives.
-        velocity.append(axis_velocity)  # Save the axis velocity.
-        acceleration.append(axis_acceleration)  # Save the axis acceleration.
-        jerk.append(axis_jerk)  # Save the axis jerk.
+    derivatives = [backward_differences(positions[:, axis], DT) for axis in range(positions.shape[1])]
+    velocity = np.column_stack([item[0] for item in derivatives])
+    acceleration = np.column_stack([item[1] for item in derivatives])
+    jerk = np.column_stack([item[2] for item in derivatives])
 
-    velocity = np.column_stack(velocity)  # Stack axis velocities into a matrix.
-    acceleration = np.column_stack(acceleration)  # Stack axis accelerations into a matrix.
-    jerk = np.column_stack(jerk)  # Stack axis jerks into a matrix.
-
-    if len(positions) > TRIM:  # Trim the startup transient once, right before returning the data.
-        positions = positions[TRIM:]  # Remove the transient from the pose trace.
-        time = time[TRIM:]  # Remove the transient from the time vector.
-        velocity = velocity[TRIM:]  # Remove the transient from the velocity trace.
-        acceleration = acceleration[TRIM:]  # Remove the transient from the acceleration trace.
-        jerk = jerk[TRIM:]  # Remove the transient from the jerk trace.
-
-    return {  # Return everything the plots and checks need.
-        "trajectory": trajectory,  # Return the generator object.
-        "targets": targets,  # Return the queued targets.
-        "positions": positions,  # Return the sampled poses.
-        "time": time,  # Return the time vector.
-        "velocity": velocity,  # Return the stacked axis velocities.
-        "acceleration": acceleration,  # Return the stacked axis accelerations.
-        "jerk": jerk,  # Return the stacked axis jerks.
-        "limits": np.asarray(trajectory.limits, dtype=float),  # Return the configured limits.
-    }  # Finish the data dictionary.
+    return {
+        "targets": targets,
+        "positions": positions[TRIM:],
+        "time": time[TRIM:],
+        "velocity": velocity[TRIM:],
+        "acceleration": acceleration[TRIM:],
+        "jerk": jerk[TRIM:],
+        "limits": motion.limits,
+    }
 
 
-def check_limits(values, limit, label):  # Check one derivative signal against its limit.
-    observed = float(np.max(np.abs(values)))  # Find the largest magnitude in the already-trimmed data.
-    passed = observed <= float(limit) * 1.05  # Allow a small numerical margin.
-    print(f"{label}: observed={observed:.6f}, limit={float(limit):.6f}, pass={passed}")  # Show the result.
-    return passed  # Return the boolean check result.
+def check_limits(values: FloatArray, limit: float, label: str) -> bool:
+    observed = float(np.max(np.abs(values)))
+    passed = observed <= float(limit) * 1.05
+    print(f"{label}: observed={observed:.6f}, limit={float(limit):.6f}, pass={passed}")
+    return passed
 
 
-def plot_single_axis(data):  # Plot the single-axis results.
-    figure, axes = plt.subplots(4, 1, figsize=(12, 10), sharex=True)  # Build a four-panel figure.
-    time = data["time"]  # Use the already-trimmed time vector.
-    positions = data["positions"]  # Use the already-trimmed position trace.
-    velocity = data["velocity"]  # Use the already-trimmed velocity trace.
-    acceleration = data["acceleration"]  # Use the already-trimmed acceleration trace.
-    jerk = data["jerk"]  # Use the already-trimmed jerk trace.
+def plot_single_axis(data: SingleSample) -> None:
+    figure, axes = plt.subplots(4, 1, figsize=(12, 10), sharex=True)
 
-    axes[0].plot(time, positions, color="tab:blue")  # Plot position versus time.
-    axes[0].set_ylabel("position")  # Label the y-axis.
-    axes[0].set_title("Single-axis trajectory")  # Add a title.
-    axes[0].grid(True)  # Show a grid.
+    axes[0].plot(data["time"], data["positions"], color="tab:blue")
+    axes[0].set_ylabel("position")
+    axes[0].set_title("Single-axis trajectory")
 
-    axes[1].plot(time, velocity, color="tab:orange")  # Plot velocity versus time.
-    axes[1].axhline(data["limits"][0], linestyle="--", color="tab:red")  # Plot the positive limit.
-    axes[1].axhline(-data["limits"][0], linestyle="--", color="tab:red")  # Plot the negative limit.
-    axes[1].set_ylabel("velocity")  # Label the y-axis.
-    axes[1].grid(True)  # Show a grid.
+    axes[1].plot(data["time"], data["velocity"], color="tab:orange")
+    axes[1].axhline(data["limits"][0], linestyle="--", color="tab:red")
+    axes[1].axhline(-data["limits"][0], linestyle="--", color="tab:red")
+    axes[1].set_ylabel("velocity")
 
-    axes[2].plot(time, acceleration, color="tab:green")  # Plot acceleration versus time.
-    axes[2].axhline(data["limits"][1], linestyle="--", color="tab:red")  # Plot the positive limit.
-    axes[2].axhline(-data["limits"][1], linestyle="--", color="tab:red")  # Plot the negative limit.
-    axes[2].set_ylabel("acceleration")  # Label the y-axis.
-    axes[2].grid(True)  # Show a grid.
+    axes[2].plot(data["time"], data["acceleration"], color="tab:green")
+    axes[2].axhline(data["limits"][1], linestyle="--", color="tab:red")
+    axes[2].axhline(-data["limits"][1], linestyle="--", color="tab:red")
+    axes[2].set_ylabel("acceleration")
 
-    axes[3].plot(time, jerk, color="tab:purple")  # Plot jerk versus time.
-    axes[3].axhline(data["limits"][2], linestyle="--", color="tab:red")  # Plot the positive limit.
-    axes[3].axhline(-data["limits"][2], linestyle="--", color="tab:red")  # Plot the negative limit.
-    axes[3].set_ylabel("jerk")  # Label the y-axis.
-    axes[3].set_xlabel("time [s]")  # Label the x-axis.
-    axes[3].grid(True)  # Show a grid.
+    axes[3].plot(data["time"], data["jerk"], color="tab:purple")
+    axes[3].axhline(data["limits"][2], linestyle="--", color="tab:red")
+    axes[3].axhline(-data["limits"][2], linestyle="--", color="tab:red")
+    axes[3].set_ylabel("jerk")
+    axes[3].set_xlabel("time [s]")
 
-    return figure
+    for axis in axes:
+        axis.grid(True)
+    figure.tight_layout()
 
 
-def plot_multi_axis(data):  # Plot the multi-axis results.
-    figure, axes = plt.subplots(4, 1, figsize=(12, 10), sharex=True)  # Build a four-panel figure.
-    colors = ["tab:blue", "tab:orange", "tab:green"]  # Choose a distinct color for each axis.
-    time = data["time"]  # Use the already-trimmed time vector.
-    positions = data["positions"]  # Use the already-trimmed position trace.
-    velocity = data["velocity"]  # Use the already-trimmed velocity trace.
-    acceleration = data["acceleration"]  # Use the already-trimmed acceleration trace.
-    jerk = data["jerk"]  # Use the already-trimmed jerk trace.
+def plot_multi_axis(data: MultiSample) -> None:
+    figure, axes = plt.subplots(4, 1, figsize=(12, 10), sharex=True)
+    colors = ["tab:blue", "tab:orange", "tab:green"]
 
-    for axis in range(data["positions"].shape[1]):  # Plot each axis position.
-        axes[0].plot(time, positions[:, axis], color=colors[axis], label=f"axis {axis}")  # Plot the trajectory.
-    axes[0].set_ylabel("position")  # Label the y-axis.
-    axes[0].set_title("Multi-axis trajectory")  # Add a title.
-    axes[0].grid(True)  # Show a grid.
-    axes[0].legend()  # Show a legend.
+    for axis_index in range(data["positions"].shape[1]):
+        color = colors[axis_index % len(colors)]
+        axes[0].plot(data["time"], data["positions"][:, axis_index], color=color, label=f"axis {axis_index}")
+        axes[1].plot(data["time"], data["velocity"][:, axis_index], color=color, label=f"axis {axis_index}")
+        axes[2].plot(data["time"], data["acceleration"][:, axis_index], color=color, label=f"axis {axis_index}")
+        axes[3].plot(data["time"], data["jerk"][:, axis_index], color=color, label=f"axis {axis_index}")
 
-    for axis in range(data["velocity"].shape[1]):  # Plot each axis velocity.
-        axes[1].plot(time, velocity[:, axis], color=colors[axis], label=f"axis {axis}")  # Plot the velocity.
-        axes[1].axhline(data["limits"][axis, 0], linestyle="--", color=colors[axis], alpha=0.5)  # Plot the positive limit.
-        axes[1].axhline(-data["limits"][axis, 0], linestyle="--", color=colors[axis], alpha=0.5)  # Plot the negative limit.
-    axes[1].set_ylabel("velocity")  # Label the y-axis.
-    axes[1].grid(True)  # Show a grid.
-    axes[1].legend()  # Show a legend.
+        axes[1].axhline(data["limits"][axis_index, 0], linestyle="--", color=color, alpha=0.5)
+        axes[1].axhline(-data["limits"][axis_index, 0], linestyle="--", color=color, alpha=0.5)
+        axes[2].axhline(data["limits"][axis_index, 1], linestyle="--", color=color, alpha=0.5)
+        axes[2].axhline(-data["limits"][axis_index, 1], linestyle="--", color=color, alpha=0.5)
+        axes[3].axhline(data["limits"][axis_index, 2], linestyle="--", color=color, alpha=0.5)
+        axes[3].axhline(-data["limits"][axis_index, 2], linestyle="--", color=color, alpha=0.5)
 
-    for axis in range(data["acceleration"].shape[1]):  # Plot each axis acceleration.
-        axes[2].plot(time, acceleration[:, axis], color=colors[axis], label=f"axis {axis}")  # Plot the acceleration.
-        axes[2].axhline(data["limits"][axis, 1], linestyle="--", color=colors[axis], alpha=0.5)  # Plot the positive limit.
-        axes[2].axhline(-data["limits"][axis, 1], linestyle="--", color=colors[axis], alpha=0.5)  # Plot the negative limit.
-    axes[2].set_ylabel("acceleration")  # Label the y-axis.
-    axes[2].grid(True)  # Show a grid.
-    axes[2].legend()  # Show a legend.
-
-    for axis in range(data["jerk"].shape[1]):  # Plot each axis jerk.
-        axes[3].plot(time, jerk[:, axis], color=colors[axis], label=f"axis {axis}")  # Plot the jerk.
-        axes[3].axhline(data["limits"][axis, 2], linestyle="--", color=colors[axis], alpha=0.5)  # Plot the positive limit.
-        axes[3].axhline(-data["limits"][axis, 2], linestyle="--", color=colors[axis], alpha=0.5)  # Plot the negative limit.
-    axes[3].set_ylabel("jerk")  # Label the y-axis.
-    axes[3].set_xlabel("time [s]")  # Label the x-axis.
-    axes[3].grid(True)  # Show a grid.
-    axes[3].legend()  # Show a legend.
-
-    return figure
+    labels = ["position", "velocity", "acceleration", "jerk"]
+    for axis, label in zip(axes, labels, strict=True):
+        axis.set_ylabel(label)
+        axis.grid(True)
+        axis.legend()
+    axes[0].set_title("Multi-axis trajectory")
+    axes[3].set_xlabel("time [s]")
+    figure.tight_layout()
 
 
-def main():  # Run the demo end to end.
+def main() -> None:
+    single = sample_single_axis()
+    multi = sample_multi_axis()
 
-    single = sample_single_axis()  # Sample the single-axis motion.
-    multi = sample_multi_axis()  # Sample the multi-axis motion.
+    print("Single-axis checks:")
+    check_limits(single["velocity"], float(single["limits"][0]), "velocity")
+    check_limits(single["acceleration"], float(single["limits"][1]), "acceleration")
+    check_limits(single["jerk"], float(single["limits"][2]), "jerk")
+    print(f"Single-axis final position: {single['positions'][-1]:.6f}")
 
-    print("Single-axis checks:")  # Label the single-axis checks.
-    single_ok = True  # Track whether all single-axis checks pass.
-    single_ok &= check_limits(single["velocity"], single["limits"][0], "velocity")  # Check velocity.
-    single_ok &= check_limits(single["acceleration"], single["limits"][1], "acceleration")  # Check acceleration.
-    single_ok &= check_limits(single["jerk"], single["limits"][2], "jerk")  # Check jerk.
-    print(f"Single-axis final position: {single['positions'][-1]:.6f}")  # Print the final position.
+    print("\nMulti-axis checks:")
+    for axis in range(multi["limits"].shape[0]):
+        check_limits(multi["velocity"][:, axis], float(multi["limits"][axis, 0]), f"axis {axis} velocity")
+        check_limits(multi["acceleration"][:, axis], float(multi["limits"][axis, 1]), f"axis {axis} acceleration")
+        check_limits(multi["jerk"][:, axis], float(multi["limits"][axis, 2]), f"axis {axis} jerk")
+    print(f"Multi-axis final position: {multi['positions'][-1]}")
 
-    print("Multi-axis checks:")  # Label the multi-axis checks.
-    multi_ok = True  # Track whether all multi-axis checks pass.
-    for axis in range(multi["limits"].shape[0]):  # Check each axis independently.
-        multi_ok &= check_limits(multi["velocity"][:, axis], multi["limits"][axis, 0], f"axis {axis} velocity")  # Check velocity.
-        multi_ok &= check_limits(multi["acceleration"][:, axis], multi["limits"][axis, 1], f"axis {axis} acceleration")  # Check acceleration.
-        multi_ok &= check_limits(multi["jerk"][:, axis], multi["limits"][axis, 2], f"axis {axis} jerk")  # Check jerk.
-    print(f"Multi-axis final pose: {multi['positions'][-1]}")  # Print the final pose.
-
-    plot_single_axis(single)  # Show the single-axis plot.
-    plot_multi_axis(multi)  # Show the multi-axis plot.
-
-    plt.show()  # Display both figures on screen.
-
+    plot_single_axis(single)
+    plot_multi_axis(multi)
+    if "agg" in plt.get_backend().lower():
+        plt.close("all")
+    else:
+        plt.show()
 
 
-
-
-if __name__ == "__main__":  # Run the demo only when executed directly.
-    main()  # Start the demo.
+if __name__ == "__main__":
+    main()

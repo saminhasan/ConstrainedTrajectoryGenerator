@@ -1,87 +1,85 @@
 # Constrained Trajectory Generator
 
-This project generates smooth position commands that stay inside velocity, acceleration, and jerk limits.
+Generate smooth position commands that obey velocity, acceleration, and jerk
+limits.  The library is meant to be easy to use from ordinary Python scripts.
 
-## Public Files
-
-- `trajectory_generator.py` is the main library module and also includes a built-in demo when run directly.
-- `main.py` is a console entry point that runs both single-axis and multi-axis examples.
-- `demo.py` runs both generators, trims startup transients, and shows plots.
-
-## Class Names
-
-- `SingleAxisTrajectoryGenerator` for one position value.
-- `MultiAxisTrajectoryGenerator` for a vector of positions.
-
-## Quick Start
-
-1. Install the dependencies:
+## Install
 
 ```bash
-pip install numpy sympy scipy matplotlib
+pip install numpy matplotlib scipy
 ```
 
-2. Run the console example:
+`numpy` is the only dependency needed by the library.  `matplotlib` and `scipy`
+are only used by `demo.py` and the tests.
 
-```bash
-python main.py
-```
-
-3. Run the plotting demo:
-
-```bash
-python demo.py
-```
-
-4. Run the module demo directly:
-
-```bash
-python trajectory_generator.py
-```
-
-## Single Axis Usage
+## One Axis
 
 ```python
-from trajectory_generator import SingleAxisTrajectoryGenerator
+from trajectory_generator import Trajectory
 
-trajectory = SingleAxisTrajectoryGenerator(
-    pos_min=0.0,
-    pos_max=100.0,
-    init_pos=2.0,
-    limits=[100.0, 500.0, 1000.0],
+motion = Trajectory(
+    start=2.0,
+    velocity=100.0,
+    acceleration=500.0,
+    jerk=1000.0,
+    bounds=(0.0, 100.0),
 )
 
-trajectory.update_target(100.0)
+motion.move_to(80.0)
 
-while trajectory.is_busy():
-    position = trajectory.get_position(0.001)
+while not motion.done:
+    position = motion.step(0.001)
     print(position)
 ```
 
-## Multi Axis Usage
+## Multiple Axes
 
 ```python
-from trajectory_generator import MultiAxisTrajectoryGenerator
+from trajectory_generator import MultiTrajectory
 
-trajectory = MultiAxisTrajectoryGenerator(
-    axis_n=3,
-    pos_min=[0.0, 0.0, 0.0],
-    pos_max=[100.0, 100.0, 100.0],
-    init_pos=[20.0, 50.0, 10.0],
-    limits=[
-        [50.0, 200.0, 1000.0],
-        [30.0, 120.0, 800.0],
-        [80.0, 300.0, 1500.0],
-    ],
+motion = MultiTrajectory(
+    start=[20.0, 50.0, 10.0],
+    velocity=[50.0, 30.0, 80.0],
+    acceleration=[200.0, 120.0, 300.0],
+    jerk=[1000.0, 800.0, 1500.0],
+    bounds=([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]),
 )
 
-trajectory.update_target([80.0, 20.0, 90.0])
+motion.move_to([80.0, 20.0, 90.0])
 
-while trajectory.is_busy():
-    pose = trajectory.get_position(0.001)
-    print(pose)
+while not motion.done:
+    position = motion.step(0.001)
+    print(position)
 ```
 
-## Plot Output
+## API
 
-The demo trims the first few samples before plotting so the startup transient does not dominate the figure.
+- `Trajectory(...)` is for one position value.
+- `MultiTrajectory(...)` is for a list of position values.
+- `move_to(target)` queues a target.
+- `step(dt)` advances time by `dt` seconds and returns the new position.
+- `done` is `True` when the current move and the queue are finished.
+- `clear()` removes queued targets.
+- `state()` returns a small status dictionary.
+
+Targets outside `bounds` are clipped into range.  If you only care about speed,
+set only `velocity`.  Add `acceleration` and `jerk` when your motor, actuator,
+or simulation has those limits too.
+
+Older names still work:
+
+- `SingleAxisTrajectoryGenerator`
+- `MultiAxisTrajectoryGenerator`
+- `update_target(...)`
+- `get_position(dt)`
+- `is_busy()`
+
+## Run Examples
+
+```bash
+python main.py
+python demo.py
+python -m unittest discover -s tests -v
+```
+
+For the math behind the generator, read [MATH.md](MATH.md).

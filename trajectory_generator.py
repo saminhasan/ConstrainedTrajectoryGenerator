@@ -1,630 +1,549 @@
+"""Smooth bounded trajectory generation.
+
+The beginner-facing API is intentionally small:
+
+    motion = Trajectory(start=0.0, velocity=100.0, bounds=(0.0, 100.0))
+    motion.move_to(80.0)
+    position = motion.step(0.001)
+
+Use ``MultiTrajectory`` for a vector of positions.  The longer
+``SingleAxisTrajectoryGenerator`` and ``MultiAxisTrajectoryGenerator`` names
+are kept as compatibility wrappers for older code.
+"""
+
+from __future__ import annotations
+
 from collections import deque
-from math import exp
+from collections.abc import Sequence
+from math import exp, inf
+from typing import TypeAlias, TypedDict
 
 import numpy as np
-import sympy as sp
-from scipy.optimize import minimize_scalar
+from numpy.typing import NDArray
 
 
-class BumpStep:
-    _shape_cache = {}
+__all__ = [
+    "Trajectory",
+    "MultiTrajectory",
+    "SingleAxisTrajectoryGenerator",
+    "MultiAxisTrajectoryGenerator",
+    "TrajectoryState",
+    "MultiTrajectoryState",
+]
+
+
+FloatArray: TypeAlias = NDArray[np.float64]
+ScalarOrVector: TypeAlias = float | Sequence[float] | FloatArray
+
+
+_SHAPE_MAX = np.array(
+    [
+        2.0400000000,
+        10.0378631479,
+        112.7782509610,
+    ],
+    dtype=float,
+)
+
+
+class TrajectoryState(TypedDict):
+    """Dictionary returned by ``Trajectory.state()``."""
+
+    position: float
+    moving: bool
+    queued: int
+    target: float | None
+    elapsed: float
+    duration: float
+
+
+class MultiTrajectoryState(TypedDict):
+    """Dictionary returned by ``MultiTrajectory.state()``."""
+
+    position: FloatArray
+    moving: bool
+    queued: int
+    target: FloatArray | None
+    elapsed: float
+    duration: float
+
+
+class _BumpStep:
+    """A smooth step from 0 to 1 with zero endpoint derivatives."""
 
     @staticmethod
-    def eval(s, eps=1e-6):
+    def value(s: float, eps: float = 1e-6) -> float:
         if s <= 0.0:
             return 0.0
         if s >= 1.0:
             return 1.0
 
-        sp_ = eps if s < eps else s
-        sm_ = eps if (1.0 - s) < eps else (1.0 - s)
-
-        a = exp(-1.0 / sp_)
-        b = exp(-1.0 / sm_)
-        den = a + b
-
-        return a / den if den > 0.0 else s
-
-    @staticmethod
-    def sympy_expr(s):
-        # Same bump definition as eval(), without endpoint guards.
-        return sp.exp(-1 / s) / (sp.exp(-1 / s) + sp.exp(-1 / (1 - s))) # pyright: ignore[reportOperatorIssue]
-
-        # Compact equivalent if SymPy gets slow:
-        # return 1 / (1 + sp.exp((1 - 2 * s) / (s * (1 - s))))
-
-    @classmethod
-    def shape_max(cls, nmax, search_eps=1e-4, grid=20001, safety=1.02):
-        key = (int(nmax), float(search_eps), int(grid), float(safety))
-
-        if key in cls._shape_cache:
-            return cls._shape_cache[key].copy()
-
-        s = sp.symbols("s", real=True)
-        expr = cls.sympy_expr(s)
-
-        funcs = []
-        for _ in range(nmax):
-            expr = sp.diff(expr, s)
-            funcs.append(sp.lambdify(s, expr, "numpy"))
-
-        xs = np.linspace(search_eps, 1.0 - search_eps, grid)
-        out = []
-
-        for order, fn in enumerate(funcs, start=1):
-            with np.errstate(all="ignore"):
-                y = np.abs(fn(xs))
-
-            y = np.asarray(y, dtype=float)
-            y[~np.isfinite(y)] = 0.0
-
-            mid = y[1:-1]
-            loc = np.where((mid >= y[:-2]) & (mid >= y[2:]))[0] + 1
-            loc = np.unique(np.r_[loc, int(np.argmax(y))])
-
-            best = float(np.max(y))
-
-            for i in loc:
-                a = xs[max(i - 1, 0)]
-                b = xs[min(i + 1, len(xs) - 1)]
-
-                if b <= a:
-                    continue
-
-                def obj(x):
-                    with np.errstate(all="ignore"):
-                        v = fn(x)
-                    v = abs(float(v))
-                    return -v if np.isfinite(v) else 1e300
-
-                res = minimize_scalar(obj, bounds=(a, b), method="bounded")
-
-                if bool(getattr(res, "success", False)):
-                    val = -float(getattr(res, "fun", np.nan))
-                    if np.isfinite(val):
-                        best = max(best, val)
-
-            out.append(best * safety)
-
-        arr = np.asarray(out, dtype=float)
-        cls._shape_cache[key] = arr.copy()
-
-        print("Bump derivative shape constants:")
-        for i, v in enumerate(arr, start=1):
-            name = {1: "vel", 2: "acc", 3: "jerk", 4: "snap"}.get(i, f"d{i}")
-            print(f"  max |S^{i}|  ({name:>4}) = {v:.12g}")
-
-        return arr
-
-
-class SingleAxisTrajectoryGenerator:
-    def __init__(
-        self,
-        pos_min,
-        pos_max,
-        init_pos,
-        limits,
-        eps=1e-6,
-        search_eps=1e-4,
-        search_grid=20001,
-        safety=1.02,
-        shape_max=None,
-    ):
-        self.pos_min = float(pos_min)
-        self.pos_max = float(pos_max)
-        self.pos = self._clamp(init_pos)
-
-        self.limits = np.asarray(limits, dtype=float)
-
-        if len(self.limits) < 1 or self.limits[0] <= 0:
-            raise ValueError("limits[0] must be velocity limit > 0")
-
-        if np.any(self.limits <= 0):
-            raise ValueError("all derivative limits must be > 0")
-
-        self.eps = float(eps)
-        self.q = deque()
-
-        self.active = False
-        self.t = 0.0
-        self.T = 0.0
-
-        self.p0 = self.pos
-        self.p1 = self.pos
-        self.dp = 0.0
-
-        if shape_max is None:
-            self.shape_max = BumpStep.shape_max(
-                nmax=len(self.limits),
-                search_eps=search_eps,
-                grid=search_grid,
-                safety=safety,
-            )
-        else:
-            self.shape_max = np.asarray(shape_max, dtype=float)
-            if len(self.shape_max) < len(self.limits):
-                raise ValueError("shape_max must have at least len(limits) values")
-
-    def _clamp(self, x):
-        return max(self.pos_min, min(self.pos_max, float(x)))
-
-    def S(self, s):
-        return BumpStep.eval(s, self.eps)
-
-    def _duration(self, dist):
-        d = abs(float(dist))
-
-        if d <= 0.0:
-            return 0.0
-
-        T = 0.0
-
-        for i, lim in enumerate(self.limits):
-            n = i + 1
-            m = self.shape_max[i]
-
-            # max |p^(n)| = |D| / T^n * max |S^(n)|
-            Ti = (d * m / lim) ** (1.0 / n)
-            T = max(T, Ti)
-
-        return T
-
-    def update_target(self, target):
-        self.q.append(self._clamp(target))
-
-    def clear_queue(self):
-        self.q.clear()
-
-    def _start_next(self):
-        if not self.q:
-            return
-
-        self.p0 = self.pos
-        self.p1 = self.q.popleft()
-        self.dp = self.p1 - self.p0
-
-        self.T = self._duration(self.dp)
-        self.t = 0.0
-
-        if self.T <= 0.0:
-            self.pos = self.p1
-            self.active = False
-        else:
-            self.active = True
-
-    def get_position(self, dt):
-        dt = float(dt)
-
-        if dt < 0.0:
-            raise ValueError("dt must be >= 0")
-
-        if not self.active:
-            self._start_next()
-            if not self.active:
-                return self.pos
-
-        self.t += dt
-
-        if self.t >= self.T:
-            self.pos = self.p1
-            self.t = self.T
-            self.active = False
-            return self.pos
-
-        s = self.t / self.T
-        self.pos = self.p0 + self.dp * self.S(s)
-
-        return self.pos
-
-    def is_busy(self):
-        return self.active or bool(self.q)
-
-    def is_active(self):
-        return self.active
-
-    def queue_size(self):
-        return len(self.q)
-
-    def current_target(self):
-        return self.p1 if self.active else None
-
-    def state(self):
-        return {
-            "pos": self.pos,
-            "active": self.active,
-            "queue_size": len(self.q),
-            "target": self.current_target(),
-            "t": self.t,
-            "T": self.T,
-        }
-
-
-class MultiAxisTrajectoryGenerator:
-    def __init__(
-        self,
-        axis_n,
-        pos_min,
-        pos_max,
-        init_pos,
-        limits,
-        eps=1e-6,
-        search_eps=1e-4,
-        search_grid=20001,
-        safety=1.02,
-        shape_max=None,
-    ):
-        self.axis_n = int(axis_n)
-
-        self.pos_min = self._vec(pos_min)
-        self.pos_max = self._vec(pos_max)
-        self.pos = np.clip(self._vec(init_pos), self.pos_min, self.pos_max)
-
-        self.limits = np.asarray(limits, dtype=float)
-
-        # limits can be:
-        # [vel, acc, jerk]
-        # or
-        # [[v0, a0, j0], [v1, a1, j1], ...]
-        if self.limits.ndim == 1:
-            if len(self.limits) < 1:
-                raise ValueError("velocity limit required")
-            self.limits = np.tile(self.limits, (self.axis_n, 1))
-
-        if self.limits.shape[0] != self.axis_n:
-            raise ValueError("limits axis count mismatch")
-
-        if np.any(self.limits <= 0):
-            raise ValueError("all limits must be > 0")
-
-        self.deriv_n = self.limits.shape[1]
-
-        self.eps = float(eps)
-        self.q = deque()
-
-        self.active = False
-        self.t = 0.0
-        self.T = 0.0
-
-        self.p0 = self.pos.copy()
-        self.p1 = self.pos.copy()
-        self.dp = np.zeros(self.axis_n, dtype=float)
-
-        if shape_max is None:
-            self.shape_max = BumpStep.shape_max(
-                nmax=self.deriv_n,
-                search_eps=search_eps,
-                grid=search_grid,
-                safety=safety,
-            )
-        else:
-            self.shape_max = np.asarray(shape_max, dtype=float)
-            if len(self.shape_max) < self.deriv_n:
-                raise ValueError("shape_max must have at least number of derivative limits")
-
-    def _vec(self, x):
-        arr = np.asarray(x, dtype=float)
-
-        if arr.ndim == 0:
-            arr = np.full(self.axis_n, float(arr), dtype=float)
-
-        if arr.shape != (self.axis_n,):
-            raise ValueError(f"expected shape ({self.axis_n},), got {arr.shape}")
-
-        return arr
-
-    def S(self, s):
-        return BumpStep.eval(s, self.eps)
-
-    def _duration(self, dp):
-        dp = np.abs(np.asarray(dp, dtype=float))
-
-        if np.all(dp <= 0.0):
-            return 0.0
-
-        T = 0.0
-
-        for axis in range(self.axis_n):
-            d = dp[axis]
-
-            if d <= 0.0:
+        left = max(float(s), eps)
+        right = max(1.0 - float(s), eps)
+        a = exp(-1.0 / left)
+        b = exp(-1.0 / right)
+        total = a + b
+        return a / total if total > 0.0 else float(s)
+
+
+def _limits_from_keywords(
+    velocity: ScalarOrVector,
+    acceleration: ScalarOrVector | None,
+    jerk: ScalarOrVector | None,
+    axis_count: int,
+) -> FloatArray:
+    if jerk is not None and acceleration is None:
+        raise ValueError("set acceleration before setting jerk")
+
+    columns = [_as_vector(velocity, axis_count, "velocity")]
+    if acceleration is not None:
+        columns.append(_as_vector(acceleration, axis_count, "acceleration"))
+    if jerk is not None:
+        columns.append(_as_vector(jerk, axis_count, "jerk"))
+
+    limits = np.column_stack(columns).astype(float)
+    if np.any(limits <= 0.0):
+        raise ValueError("motion limits must be greater than zero")
+    return limits
+
+
+def _limits_from_sequence(limits: Sequence[float] | FloatArray, axis_count: int) -> FloatArray:
+    arr = np.asarray(limits, dtype=float)
+    if arr.ndim == 1:
+        if not 1 <= arr.shape[0] <= len(_SHAPE_MAX):
+            raise ValueError("limits must contain velocity, optional acceleration, and optional jerk")
+        arr = np.tile(arr, (axis_count, 1))
+    elif arr.ndim != 2:
+        raise ValueError("limits must be a list like [velocity, acceleration, jerk]")
+
+    if arr.shape[0] != axis_count:
+        raise ValueError(f"limits must describe {axis_count} axis/axes")
+    if not 1 <= arr.shape[1] <= len(_SHAPE_MAX):
+        raise ValueError("limits must include velocity and at most acceleration and jerk")
+    if np.any(arr <= 0.0):
+        raise ValueError("motion limits must be greater than zero")
+    return arr.astype(float)
+
+
+def _as_vector(value: ScalarOrVector, axis_count: int, name: str) -> FloatArray:
+    arr = np.asarray(value, dtype=float)
+    if arr.ndim == 0:
+        return np.full(axis_count, float(arr), dtype=float)
+    if arr.shape != (axis_count,):
+        raise ValueError(f"{name} must be a number or have shape ({axis_count},), got {arr.shape}")
+    return arr.astype(float)
+
+
+def _duration(delta: FloatArray, limits: FloatArray) -> float:
+    distance = np.abs(delta)
+    if np.all(distance <= 0.0):
+        return 0.0
+
+    duration = 0.0
+    for axis in range(limits.shape[0]):
+        for order in range(limits.shape[1]):
+            axis_distance = distance[axis]
+            if axis_distance <= 0.0:
                 continue
 
-            for i in range(self.deriv_n):
-                n = i + 1
-                m = self.shape_max[i]
-                lim = self.limits[axis, i]
+            derivative_order = order + 1
+            shape_max = _SHAPE_MAX[order]
+            limit = limits[axis, order]
+            candidate = (axis_distance * shape_max / limit) ** (1.0 / derivative_order)
+            duration = max(duration, float(candidate))
+    return duration
 
-                # max |p_axis^(n)| = |D_axis| / T^n * max |S^(n)|
-                Ti = (d * m / lim) ** (1.0 / n)
-                T = max(T, Ti)
 
-        return T
+class Trajectory:
+    """Generate one smooth position command.
 
-    def update_target(self, target):
-        target = np.clip(self._vec(target), self.pos_min, self.pos_max)
-        self.q.append(target)
+    Parameters
+    ----------
+    start:
+        Initial position.
+    velocity:
+        Maximum speed.
+    acceleration:
+        Optional maximum acceleration.
+    jerk:
+        Optional maximum jerk.  If you set this, also set ``acceleration``.
+    bounds:
+        Optional ``(min_position, max_position)``.  Targets are clipped to this
+        range, which is friendly for simple robot and actuator examples.
+    """
 
-    def clear_queue(self):
-        self.q.clear()
+    def __init__(
+        self,
+        start: float = 0.0,
+        *,
+        velocity: float,
+        acceleration: float | None = None,
+        jerk: float | None = None,
+        bounds: tuple[float, float] | None = None,
+    ) -> None:
+        self._minimum = -inf if bounds is None else float(bounds[0])
+        self._maximum = inf if bounds is None else float(bounds[1])
+        if self._minimum > self._maximum:
+            raise ValueError("bounds minimum must be <= bounds maximum")
 
-    def _start_next(self):
-        if not self.q:
-            return
+        self._limits = _limits_from_keywords(velocity, acceleration, jerk, axis_count=1)
+        self._queue: deque[float] = deque()
 
-        self.p0 = self.pos.copy()
-        self.p1 = self.q.popleft()
-        self.dp = self.p1 - self.p0
+        self._position = self._clamp(float(start))
+        self._start = self._position
+        self._target = self._position
+        self._distance = 0.0
+        self._elapsed = 0.0
+        self._duration = 0.0
+        self._moving = False
 
-        self.T = self._duration(self.dp)
-        self.t = 0.0
+    @property
+    def position(self) -> float:
+        return self._position
 
-        if self.T <= 0.0:
-            self.pos = self.p1.copy()
-            self.active = False
-        else:
-            self.active = True
+    @property
+    def pos(self) -> float:
+        """Compatibility alias for older examples."""
 
-    def get_position(self, dt):
+        return self._position
+
+    @property
+    def limits(self) -> FloatArray:
+        return self._limits[0].copy()
+
+    @property
+    def done(self) -> bool:
+        return not self._moving and not self._queue
+
+    @property
+    def moving(self) -> bool:
+        return self._moving
+
+    @property
+    def active(self) -> bool:
+        """Compatibility alias for older examples."""
+
+        return self._moving
+
+    @property
+    def duration(self) -> float:
+        return self._duration
+
+    @property
+    def T(self) -> float:
+        """Compatibility alias for older examples."""
+
+        return self._duration
+
+    @property
+    def elapsed(self) -> float:
+        return self._elapsed
+
+    @property
+    def t(self) -> float:
+        """Compatibility alias for older examples."""
+
+        return self._elapsed
+
+    def move_to(self, target: float) -> None:
+        """Queue a new target position."""
+
+        self._queue.append(self._clamp(float(target)))
+
+    def step(self, dt: float) -> float:
+        """Advance by ``dt`` seconds and return the new position."""
+
         dt = float(dt)
-
         if dt < 0.0:
             raise ValueError("dt must be >= 0")
 
-        if not self.active:
+        if not self._moving:
             self._start_next()
-            if not self.active:
-                return self.pos.copy()
+            if not self._moving:
+                return self._position
 
-        self.t += dt
+        self._elapsed += dt
+        if self._elapsed >= self._duration:
+            self._position = self._target
+            self._elapsed = self._duration
+            self._moving = False
+            return self._position
 
-        if self.t >= self.T:
-            self.pos = self.p1.copy()
-            self.t = self.T
-            self.active = False
-            return self.pos.copy()
+        s = self._elapsed / self._duration
+        self._position = self._start + self._distance * _BumpStep.value(s)
+        return self._position
 
-        s = self.t / self.T
-        self.pos = self.p0 + self.dp * self.S(s)
+    def clear(self) -> None:
+        """Discard queued targets.  The current move keeps running."""
 
-        return self.pos.copy()
+        self._queue.clear()
 
-    def is_busy(self):
-        return self.active or bool(self.q)
-
-    def is_active(self):
-        return self.active
-
-    def queue_size(self):
-        return len(self.q)
-
-    def current_target(self):
-        return self.p1.copy() if self.active else None
-
-    def state(self):
+    def state(self) -> TrajectoryState:
         return {
-            "pos": self.pos.copy(),
-            "active": self.active,
-            "queue_size": len(self.q),
+            "position": self._position,
+            "moving": self._moving,
+            "queued": len(self._queue),
             "target": self.current_target(),
-            "t": self.t,
-            "T": self.T,
+            "elapsed": self._elapsed,
+            "duration": self._duration,
         }
 
+    def current_target(self) -> float | None:
+        return self._target if self._moving else None
 
-if __name__ == "__main__":
-    import matplotlib.pyplot as plt
-    from scipy.signal import lfilter
+    def _clamp(self, value: float) -> float:
+        return max(self._minimum, min(self._maximum, value))
 
-    trajectory_s = SingleAxisTrajectoryGenerator(
-        pos_min=0.0,
-        pos_max=100.0,
-        init_pos=2.0,
-        limits=[100.0, 500.0, 1000.0],
-    )
+    def _start_next(self) -> None:
+        if not self._queue:
+            return
 
-    trajectory_s.update_target(90.0)
+        self._start = self._position
+        self._target = self._queue.popleft()
+        self._distance = self._target - self._start
+        self._duration = _duration(np.array([self._distance], dtype=float), self._limits)
+        self._elapsed = 0.0
 
-    dt = 0.001
-    pos = []
+        if self._duration <= 0.0:
+            self._position = self._target
+            self._moving = False
+        else:
+            self._moving = True
 
-    while trajectory_s.is_busy():
-        pos.append(trajectory_s.get_position(dt))
+    # Older method names kept so existing scripts continue to run.
+    def update_target(self, target: float) -> None:
+        self.move_to(target)
 
-    pos = np.asarray(pos, dtype=float)
-    t = np.arange(len(pos)) * dt
+    def get_position(self, dt: float) -> float:
+        return self.step(dt)
 
-    b_vel = np.array([25, -48, 36, -16, 3], dtype=float) / (12.0 * dt)
-    b_acc = np.array([35, -104, 114, -56, 11], dtype=float) / (12.0 * dt**2)
-    b_jerk = np.array([5, -18, 24, -14, 3], dtype=float) / (2.0 * dt**3)
+    def clear_queue(self) -> None:
+        self.clear()
 
-    vel = lfilter(b_vel, [1.0], pos)
-    acc = lfilter(b_acc, [1.0], pos)
-    jerk = lfilter(b_jerk, [1.0], pos)
+    def is_busy(self) -> bool:
+        return not self.done
 
-    trim = 20
+    def is_active(self) -> bool:
+        return self._moving
 
-    tt = t[trim:]
-    vel_check = vel[trim:]
-    acc_check = acc[trim:]
-    jerk_check = jerk[trim:]
-
-    vmax = float(np.max(np.abs(vel_check)))
-    amax = float(np.max(np.abs(acc_check)))
-    jmax = float(np.max(np.abs(jerk_check)))
-
-    limits = trajectory_s.limits
-
-    print("\nMove:")
-    print(f"  from       = 2.0")
-    print(f"  to         = 90.0")
-    print(f"  distance   = {90.0 - 2.0}")
-    print(f"  duration   = {len(pos) * dt:.6f} s")
-    print(f"  planned T  = {trajectory_s.T:.6f} s")
-    print(f"  samples    = {len(pos)}")
-
-    print("\nDerivative limit check:")
-    print(f"  velocity max     = {vmax:.6f}   limit = {limits[0]:.6f}   utilization = {vmax / limits[0]:.3f}")
-    print(f"  acceleration max = {amax:.6f}   limit = {limits[1]:.6f}   utilization = {amax / limits[1]:.3f}")
-    print(f"  jerk max         = {jmax:.6f}   limit = {limits[2]:.6f}   utilization = {jmax / limits[2]:.3f}")
-
-    plt.figure()
-    plt.plot(t, pos)
-    plt.xlabel("time [s]")
-    plt.ylabel("position")
-    plt.title("Position Command")
-    plt.grid(True)
-
-    plt.figure()
-    plt.plot(tt, vel_check)
-    plt.axhline(limits[0], linestyle="--")
-    plt.axhline(-limits[0], linestyle="--")
-    plt.xlabel("time [s]")
-    plt.ylabel("velocity")
-    plt.title("Velocity")
-    plt.grid(True)
-
-    plt.figure()
-    plt.plot(tt, acc_check)
-    plt.axhline(limits[1], linestyle="--")
-    plt.axhline(-limits[1], linestyle="--")
-    plt.xlabel("time [s]")
-    plt.ylabel("acceleration")
-    plt.title("Acceleration")
-    plt.grid(True)
-
-    plt.figure()
-    plt.plot(tt, jerk_check)
-    plt.axhline(limits[2], linestyle="--")
-    plt.axhline(-limits[2], linestyle="--")
-    plt.xlabel("time [s]")
-    plt.ylabel("jerk")
-    plt.title("Jerk")
-    plt.grid(True)
-
-    plt.show()
+    def queue_size(self) -> int:
+        return len(self._queue)
 
 
-    axis_n = 3
+class MultiTrajectory:
+    """Generate one smooth vector position command.
 
-    trajectory_m = MultiAxisTrajectoryGenerator(
-        axis_n=axis_n,
-        pos_min=[0.0, 0.0, 0.0],
-        pos_max=[100.0, 100.0, 100.0],
-        init_pos=[20.0, 50.0, 10.0],
-        limits=[
-            [50.0, 200.0, 1000.0],   # axis 0: vel, acc, jerk
-            [30.0, 120.0, 800.0],    # axis 1
-            [80.0, 300.0, 1500.0],   # axis 2
-        ],
-    )
+    ``start`` decides the number of axes.  Limits may be one number shared by
+    every axis or a list with one value per axis.
+    """
 
-    trajectory_m.update_target([80.0, 20.0, 90.0])
-    trajectory_m.update_target([10.0, 90.0, 40.0])
-    trajectory_m.update_target([60.0, 40.0, 70.0])
+    def __init__(
+        self,
+        start: Sequence[float] | FloatArray,
+        *,
+        velocity: ScalarOrVector,
+        acceleration: ScalarOrVector | None = None,
+        jerk: ScalarOrVector | None = None,
+        bounds: tuple[ScalarOrVector, ScalarOrVector] | None = None,
+    ) -> None:
+        start_array = np.asarray(start, dtype=float)
+        if start_array.ndim != 1 or start_array.size == 0:
+            raise ValueError("start must be a non-empty list of positions")
 
-    dt = 0.001
-    pos = []
+        self.axis_count = int(start_array.shape[0])
+        self._limits = _limits_from_keywords(velocity, acceleration, jerk, self.axis_count)
 
-    while trajectory_m.is_busy():
-        p = trajectory_m.get_position(dt)
-        pos.append(p)
+        if bounds is None:
+            self._minimum = np.full(self.axis_count, -inf, dtype=float)
+            self._maximum = np.full(self.axis_count, inf, dtype=float)
+        else:
+            self._minimum = _as_vector(bounds[0], self.axis_count, "bounds minimum")
+            self._maximum = _as_vector(bounds[1], self.axis_count, "bounds maximum")
+        if np.any(self._minimum > self._maximum):
+            raise ValueError("every bounds minimum must be <= its maximum")
+
+        self._queue: deque[FloatArray] = deque()
+        self._position = np.clip(start_array, self._minimum, self._maximum).astype(float)
+        self._start = self._position.copy()
+        self._target = self._position.copy()
+        self._delta = np.zeros(self.axis_count, dtype=float)
+        self._elapsed = 0.0
+        self._duration = 0.0
+        self._moving = False
+
+    @property
+    def position(self) -> FloatArray:
+        return self._position.copy()
+
+    @property
+    def pos(self) -> FloatArray:
+        """Compatibility alias for older examples."""
+
+        return self.position
+
+    @property
+    def limits(self) -> FloatArray:
+        return self._limits.copy()
+
+    @property
+    def done(self) -> bool:
+        return not self._moving and not self._queue
+
+    @property
+    def moving(self) -> bool:
+        return self._moving
+
+    @property
+    def active(self) -> bool:
+        """Compatibility alias for older examples."""
+
+        return self._moving
+
+    @property
+    def duration(self) -> float:
+        return self._duration
+
+    @property
+    def T(self) -> float:
+        """Compatibility alias for older examples."""
+
+        return self._duration
+
+    @property
+    def elapsed(self) -> float:
+        return self._elapsed
+
+    @property
+    def t(self) -> float:
+        """Compatibility alias for older examples."""
+
+        return self._elapsed
+
+    def move_to(self, target: Sequence[float] | FloatArray) -> None:
+        """Queue a new target position."""
+
+        target_array = _as_vector(target, self.axis_count, "target")
+        self._queue.append(np.clip(target_array, self._minimum, self._maximum))
+
+    def step(self, dt: float) -> FloatArray:
+        """Advance by ``dt`` seconds and return the new position."""
+
+        dt = float(dt)
+        if dt < 0.0:
+            raise ValueError("dt must be >= 0")
+
+        if not self._moving:
+            self._start_next()
+            if not self._moving:
+                return self.position
+
+        self._elapsed += dt
+        if self._elapsed >= self._duration:
+            self._position = self._target.copy()
+            self._elapsed = self._duration
+            self._moving = False
+            return self.position
+
+        s = self._elapsed / self._duration
+        self._position = self._start + self._delta * _BumpStep.value(s)
+        return self.position
+
+    def clear(self) -> None:
+        """Discard queued targets.  The current move keeps running."""
+
+        self._queue.clear()
+
+    def state(self) -> MultiTrajectoryState:
+        return {
+            "position": self.position,
+            "moving": self._moving,
+            "queued": len(self._queue),
+            "target": self.current_target(),
+            "elapsed": self._elapsed,
+            "duration": self._duration,
+        }
+
+    def current_target(self) -> FloatArray | None:
+        return self._target.copy() if self._moving else None
+
+    def _start_next(self) -> None:
+        if not self._queue:
+            return
+
+        self._start = self._position.copy()
+        self._target = self._queue.popleft()
+        self._delta = self._target - self._start
+        self._duration = _duration(self._delta, self._limits)
+        self._elapsed = 0.0
+
+        if self._duration <= 0.0:
+            self._position = self._target.copy()
+            self._moving = False
+        else:
+            self._moving = True
+
+    # Older method names kept so existing scripts continue to run.
+    def update_target(self, target: Sequence[float] | FloatArray) -> None:
+        self.move_to(target)
+
+    def get_position(self, dt: float) -> FloatArray:
+        return self.step(dt)
+
+    def clear_queue(self) -> None:
+        self.clear()
+
+    def is_busy(self) -> bool:
+        return not self.done
+
+    def is_active(self) -> bool:
+        return self._moving
+
+    def queue_size(self) -> int:
+        return len(self._queue)
 
 
-    pos = np.asarray(pos, dtype=float)
-    t = np.arange(len(pos)) * dt
+class SingleAxisTrajectoryGenerator(Trajectory):
+    """Compatibility wrapper for the original single-axis class name."""
 
-    b_vel = np.array([25, -48, 36, -16, 3], dtype=float) / (12.0 * dt)
-    b_acc = np.array([35, -104, 114, -56, 11], dtype=float) / (12.0 * dt**2)
-    b_jerk = np.array([5, -18, 24, -14, 3], dtype=float) / (2.0 * dt**3)
+    def __init__(
+        self,
+        pos_min: float,
+        pos_max: float,
+        init_pos: float,
+        limits: Sequence[float] | FloatArray,
+        **_: object,
+    ) -> None:
+        limit_array = _limits_from_sequence(limits, axis_count=1)[0]
+        super().__init__(
+            start=init_pos,
+            velocity=float(limit_array[0]),
+            acceleration=float(limit_array[1]) if len(limit_array) > 1 else None,
+            jerk=float(limit_array[2]) if len(limit_array) > 2 else None,
+            bounds=(pos_min, pos_max),
+        )
 
-    vel = np.column_stack([lfilter(b_vel, [1.0], pos[:, i]) for i in range(axis_n)])
-    acc = np.column_stack([lfilter(b_acc, [1.0], pos[:, i]) for i in range(axis_n)])
-    jerk = np.column_stack([lfilter(b_jerk, [1.0], pos[:, i]) for i in range(axis_n)])
 
-    trim = 20
-    tt = t[trim:]
+class MultiAxisTrajectoryGenerator(MultiTrajectory):
+    """Compatibility wrapper for the original multi-axis class name."""
 
-    print("\nDerivative limit check:")
-    for ax in range(axis_n):
-        vmax = float(np.max(np.abs(vel[trim:, ax])))
-        amax = float(np.max(np.abs(acc[trim:, ax])))
-        jmax = float(np.max(np.abs(jerk[trim:, ax])))
-
-        print(f"\nAxis {ax}:")
-        print(f"  velocity max     = {vmax:.6f}   limit = {trajectory_m.limits[ax, 0]:.6f}   pass = {vmax <= trajectory_m.limits[ax, 0]}")
-        print(f"  acceleration max = {amax:.6f}   limit = {trajectory_m.limits[ax, 1]:.6f}   pass = {amax <= trajectory_m.limits[ax, 1]}")
-        print(f"  jerk max         = {jmax:.6f}   limit = {trajectory_m.limits[ax, 2]:.6f}   pass = {jmax <= trajectory_m   .limits[ax, 2]}")
-
-    print("\nMove finished:")
-    print(f"  final pose = {pos[-1]}")
-    print(f"  samples    = {len(pos)}")
-    print(f"  duration   = {len(pos) * dt:.6f} s")
-
-    plt.figure()
-    plt.plot(t, pos)
-    plt.xlabel("time [s]")
-    plt.ylabel("position")
-    plt.title("Multi-Axis Position Command")
-    plt.grid(True)
-    plt.show()
-
-    colors = [
-        "tab:blue",
-        "tab:orange",
-        "tab:green",
-        "tab:red",
-        "tab:purple",
-        "tab:brown",
-        "tab:pink",
-        "tab:gray",
-        "tab:olive",
-        "tab:cyan",
-    ]
-
-    plt.figure()
-    for ax in range(axis_n):
-        c = colors[ax % len(colors)]
-        plt.plot(t, pos[:, ax], label=f"axis {ax}", color=c)
-    plt.xlabel("time [s]")
-    plt.ylabel("position")
-    plt.title("Multi-Axis Position Command")
-    plt.grid(True)
-    plt.legend()
-
-    plt.figure()
-    for ax in range(axis_n):
-        c = colors[ax % len(colors)]
-        plt.plot(tt, vel[trim:, ax], label=f"axis {ax}", color=c)
-        plt.axhline(trajectory_m.limits[ax, 0], linestyle="--", color=c, alpha=0.7)
-        plt.axhline(-trajectory_m.limits[ax, 0], linestyle="--", color=c, alpha=0.7)
-    plt.xlabel("time [s]")
-    plt.ylabel("velocity")
-    plt.title("Velocity Check")
-    plt.grid(True)
-    plt.legend()
-
-    plt.figure()
-    for ax in range(axis_n):
-        c = colors[ax % len(colors)]
-        plt.plot(tt, acc[trim:, ax], label=f"axis {ax}", color=c)
-        plt.axhline(trajectory_m.limits[ax, 1], linestyle="--", color=c, alpha=0.7)
-        plt.axhline(-trajectory_m.limits[ax, 1], linestyle="--", color=c, alpha=0.7)
-    plt.xlabel("time [s]")
-    plt.ylabel("acceleration")
-    plt.title("Acceleration Check")
-    plt.grid(True)
-    plt.legend()
-
-    plt.figure()
-    for ax in range(axis_n):
-        c = colors[ax % len(colors)]
-        plt.plot(tt, jerk[trim:, ax], label=f"axis {ax}", color=c)
-        plt.axhline(trajectory_m.limits[ax, 2], linestyle="--", color=c, alpha=0.7)
-        plt.axhline(-trajectory_m.limits[ax, 2], linestyle="--", color=c, alpha=0.7)
-    plt.xlabel("time [s]")
-    plt.ylabel("jerk")
-    plt.title("Jerk Check")
-    plt.grid(True)
-    plt.legend()
-
-    plt.show()
+    def __init__(
+        self,
+        axis_n: int,
+        pos_min: ScalarOrVector,
+        pos_max: ScalarOrVector,
+        init_pos: Sequence[float] | FloatArray,
+        limits: Sequence[float] | Sequence[Sequence[float]] | FloatArray,
+        **_: object,
+    ) -> None:
+        axis_count = int(axis_n)
+        start = _as_vector(init_pos, axis_count, "init_pos")
+        limit_array = _limits_from_sequence(limits, axis_count)
+        acceleration: FloatArray | None = limit_array[:, 1] if limit_array.shape[1] > 1 else None
+        jerk: FloatArray | None = limit_array[:, 2] if limit_array.shape[1] > 2 else None
+        super().__init__(
+            start=start,
+            velocity=limit_array[:, 0],
+            acceleration=acceleration,
+            jerk=jerk,
+            bounds=(pos_min, pos_max),
+        )
